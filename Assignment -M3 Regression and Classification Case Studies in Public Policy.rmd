@@ -1,0 +1,613 @@
+---
+title: "Assignment -M3: Regression and Classification Case Studies in Public Policy"
+author: "Fatima Al Moussawi - Hassan Nasser - Zamzam Atwi"
+date: "`r Sys.Date()`"
+output: 
+  html_document:
+    code_folding: hide
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(
+  collapse = TRUE,
+  comment = "#>"
+)
+```
+```{r}
+# source : https://raw.githubusercontent.com/urbanSpatial/Public-Policy-Analytics-Landing/master/functions.r
+
+iterateThresholds <- function(data, observedClass, predictedProbs, group) {
+  #This function takes as its inputs, a data frame with an observed binomial class (1 or 0); a vector of predicted #probabilities; and optionally a group indicator like race. It returns accuracy plus counts and rates of confusion matrix #outcomes. It's a bit verbose because of the if (missing(group)). I don't know another way to make an optional parameter.
+  observedClass <- enquo(observedClass)
+  predictedProbs <- enquo(predictedProbs)
+  group <- enquo(group)
+  x = .01
+  all_prediction <- data.frame()
+  
+  if (missing(group)) {
+    
+    while (x <= 1) {
+      this_prediction <- data.frame()
+      
+      this_prediction <-
+        data %>%
+        mutate(predclass = ifelse(!!predictedProbs > x, 1,0)) %>%
+        count(predclass, !!observedClass) %>%
+        summarize(Count_TN = sum(n[predclass==0 & !!observedClass==0]),
+                  Count_TP = sum(n[predclass==1 & !!observedClass==1]),
+                  Count_FN = sum(n[predclass==0 & !!observedClass==1]),
+                  Count_FP = sum(n[predclass==1 & !!observedClass==0]),
+                  Rate_TP = Count_TP / (Count_TP + Count_FN),
+                  Rate_FP = Count_FP / (Count_FP + Count_TN),
+                  Rate_FN = Count_FN / (Count_FN + Count_TP),
+                  Rate_TN = Count_TN / (Count_TN + Count_FP),
+                  Accuracy = (Count_TP + Count_TN) / 
+                    (Count_TP + Count_TN + Count_FN + Count_FP)) %>%
+        mutate(Threshold = round(x,2))
+      
+      all_prediction <- rbind(all_prediction,this_prediction)
+      x <- x + .01
+    }
+    return(all_prediction)
+  }
+  else if (!missing(group)) { 
+    while (x <= 1) {
+      this_prediction <- data.frame()
+      
+      this_prediction <-
+        data %>%
+        mutate(predclass = ifelse(!!predictedProbs > x, 1,0)) %>%
+        group_by(!!group) %>%
+        count(predclass, !!observedClass) %>%
+        summarize(Count_TN = sum(n[predclass==0 & !!observedClass==0]),
+                  Count_TP = sum(n[predclass==1 & !!observedClass==1]),
+                  Count_FN = sum(n[predclass==0 & !!observedClass==1]),
+                  Count_FP = sum(n[predclass==1 & !!observedClass==0]),
+                  Rate_TP = Count_TP / (Count_TP + Count_FN),
+                  Rate_FP = Count_FP / (Count_FP + Count_TN),
+                  Rate_FN = Count_FN / (Count_FN + Count_TP),
+                  Rate_TN = Count_TN / (Count_TN + Count_FP),
+                  Accuracy = (Count_TP + Count_TN) / 
+                    (Count_TP + Count_TN + Count_FN + Count_FP)) %>%
+        mutate(Threshold = round(x,2))
+      
+      all_prediction <- rbind(all_prediction,this_prediction)
+      x <- x + .01
+    }
+    return(all_prediction)
+  }
+}
+
+plotTheme <- function(base_size = 12, title_size = 16) {
+  theme(
+    text = element_text( color = "black"),
+    plot.title = element_text(size = title_size, colour = "black"), 
+    plot.subtitle = element_text(face="italic"),
+    plot.caption = element_text(hjust=0),
+    axis.ticks = element_blank(),
+    panel.background = element_blank(),
+    panel.grid.major = element_line("grey80", size = 0.1),
+    panel.grid.minor = element_blank(),
+    panel.border = element_rect(colour = "black", fill=NA, size=2),
+    strip.background = element_rect(fill = "grey80", color = "white"),
+    strip.text = element_text(size=12),
+    axis.title = element_text(size=12),
+    axis.text = element_text(size=10),
+    plot.background = element_blank(),
+    legend.background = element_blank(),
+    legend.title = element_text(colour = "black", face = "italic"),
+    legend.text = element_text(colour = "black", face = "italic"),
+    strip.text.x = element_text(size = 14)
+  )
+}
+```
+# Install any missing packages and load data
+```{r, echo= TRUE, include = TRUE, message = FALSE, warning = FALSE}
+options(scipen=10000000)
+# List of required packages
+required_packages <- c(
+  "tidyverse", "caret", "knitr", "pscl", "plotROC","pROC", "scales"
+)
+
+# Function to check and install missing packages
+check_and_install_packages <- function(packages) {
+  # Check if packages are installed
+  missing_packages <- setdiff(packages, rownames(installed.packages()))
+  
+  # Install missing packages
+  if (length(missing_packages) > 0) {
+    install.packages(missing_packages, repos = "https://cloud.r-project.org/")
+  }
+  
+  # Load all packages
+  invisible(sapply(packages, require, character.only = TRUE))
+}
+
+# Call the function to check and install missing packages
+check_and_install_packages(required_packages)
+
+palette5 <- c("#981FAC","#CB0F8B","#FF006A","#FE4C35","#FE9900")
+palette4 <- c("#981FAC","#FF006A","#FE4C35","#FE9900")
+palette2 <- c("#981FAC","#FF006A")
+
+# Load Data 
+housing_subsidy_path <- "https://raw.githubusercontent.com/urbanSpatial/Public-Policy-Analytics-Landing/master/DATA/Chapter6/housingSubsidy.csv"
+
+housing_subsidy_data <- read.csv(housing_subsidy_path) %>%
+  na.omit() %>%
+  mutate(y_numeric = as.factor(y_numeric))
+
+# Numeric variables
+numeric_vars <- c("age", "previous", "unemploy_rate", "cons.price.idx", "cons.conf.idx", "inflation_rate", "spent_on_repairs")
+
+# Categorical variables
+categorical_vars <- c("job", "marital", "education", "taxLien", "mortgage", "taxbill_in_phl", "contact", "month", "day_of_week","campaign", "pdays", "poutcome")
+
+# Convert categorical variables to factors
+housing_subsidy_data[categorical_vars] <- lapply(housing_subsidy_data[categorical_vars], as.factor)
+
+housing_subsidy_data <- housing_subsidy_data %>%
+  select(-X) # Remove the first column
+```
+# Introduction 
+
+Emil City is considering a more proactive approach for targeting home owners who qualify for a home repair tax credit program. Based on a dataset from previous years, we implement a logistic regression to predict program enrollment and assess whether the use of a predictive model can improve the net revenue produced by the program. We compare the base dataset to a dataset including several engineered features. We find that, in both cases, the net revenue is a significant improvement over the current process of random outreach. We further find that feature engineering can improve the performance of the model and inform future outreach. Although we note several ways in which the model could be improved, we recommend that it be put into production given that even a moderately successful preditive model offers a substantial improvement over random outreach 
+
+| Variable          | Description                                           | Class      | Notes                                               |
+|-------------------|-------------------------------------------------------|------------|-----------------------------------------------------|
+| age               | Age of homeowner                                     | Numeric    |                                                     |
+| job               | Occupation indicator                                 | Category   |                                                     |
+| marital           | Marital Status                                       | Category   |                                                     |
+| education         | Educational attainment                              | Category   |                                                     |
+| taxLien           | Is there a lien against the owner’s property?        | Category   |                                                     |
+| mortgage          | Is the owner carrying a mortgage                     | Category   |                                                     |
+| taxbill_in_phl    | Is the owner’s full-time residence not in Philadelphia | Category |                                                     |
+| contact           | How have we previously contacted individual?         | Category   |                                                     |
+| month             | Month we last contacted individual                   | Category   |                                                     |
+| day_of_week       | Day of the week we last contacted individual        | Category   |                                                     |
+| campaign          | # of contacts for this individual for this campaign  | Category   |                                                     |
+| pdays             | # days after individual last contacted from a previous program | Category | 999 = client not previously contacted               |
+| previous          | # of contacts before this campaign for this individual | Numeric  |                                                     |
+| poutcome          | Outcome of the previous marketing campaign          | Categorical|                                                     |
+| unemploy_rate     | Unemployment rate at the time of the campaign       | Numeric    |                                                     |
+| cons.price.idx    | Consumer Price Index at campaign time                | Numeric    |                                                     |
+| cons.conf.idx     | Consumer confidence index at the time of the campaign| Numeric  |                                                     |
+| inflation_rate    | US Inflation Rate                                    | Numeric    | Daily indicator                                     |
+| spent_on_repairs  | Amount annually spent on home repairs               | Numeric    |                                                     |
+| y                 | Indicates the individual took the credit             | Category   | Yes/No (but you may wish to recode to numeric)     |
+
+# Deliverables 1:
+
+## 1. One paragraph on the motivation for the analysis.
+
+The City of Emil, through its Department of Housing and Community Development (HCD), has long recognized the transformative potential of its home repair tax credit program in enhancing the living conditions of its residents and uplifting the local housing market. Despite being operational for nearly two decades, the program has struggled with low participation rates, with only about 11% of contacted eligible homeowners taking advantage of the credit annually. This underutilization highlights a significant gap between the program's potential benefits and its actual impact on the community. The recent decision to employ a data-driven approach marks a pivotal shift towards optimizing resource allocation and maximizing the program's reach and effectiveness. By leveraging historical data and advanced analytics, this analysis aims to develop a predictive model that accurately identifies homeowners most likely to participate in the program. This targeted strategy not only promises to enhance the efficiency of HCD's outreach efforts but also to significantly amplify the program's positive externalities on property values and neighborhood revitalization. As HCD's first data scientist, the responsibility to harness the power of data to bridge this gap and drive meaningful change in the community is both a formidable challenge and an unprecedented opportunity to demonstrate the value of data-driven decision-making in public sector initiatives.
+
+# Deliverables 2:
+
+## 2. Develop and interpret data visualizations that describe feature importance/correlation.
+
+```{r, message = FALSE, warning = FALSE }
+# Plotting
+housing_subsidy_data %>%
+  dplyr::select(y_numeric, numeric_vars) %>%
+  gather(Variable, value, -y_numeric) %>%
+  ggplot(aes(y_numeric, value, fill = y_numeric)) + 
+  geom_bar(position = "dodge", stat = "summary", fun = "mean") + 
+  facet_wrap(~Variable, scales = "free") +
+  labs(x = "y_numeric", y = "Mean", 
+       title = "Feature associations with the target variable",
+       subtitle = "(Continuous outcomes)") +
+  theme(legend.position = "none")
+```
+Three interesting correlations that we can interpret from the above means plots are:
+1.	`Unemployment rate at the time of campaign`: as the unemployment rate increase this indicates the individual will not take the credit.
+2.	`Previous`: the homeowners with a greater number of contacts before the campaign indicates that they took the credit.
+3.	`Inflation rate`: the more the inflation rate it indicates the less the probability the homeowner will take the credit.
+
+
+```{r, message = FALSE, warning = FALSE}
+housing_subsidy_data %>%
+  dplyr::select(y_numeric, categorical_vars) %>%
+  gather(Variable, value, -y_numeric) %>%
+  count(Variable, value, y_numeric) %>%
+  ggplot(aes(value, n, fill = y_numeric)) +   
+  geom_bar(position = "dodge", stat = "identity") +
+  facet_wrap(~Variable, scales = "free") +
+  scale_fill_manual(values = palette2) +
+  labs(x = "y_numeric", y = "Count",
+       title = "Feature associations with the target variable",
+       subtitle = "Categorical features") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+From the above ETA, some minor data cleaning is required: we find that the singular occurrence of “illiterate” in the `education` column in our base dataset makes it impossible to resample properly for our model, so we group it in with the “basic.4y” category as “basic.4y or less”. Likewise, we group the singular occurence of “yes” in the `taxLien` column in with the “unknown” category as “unknown/yes”.
+```{r}
+# collapse classes to avoid resampling issues in train/test split (only one observation of "illiterate" and "yes")
+housing_subsidy_data <- housing_subsidy_data %>%
+                          mutate(education = case_when(
+                            education == "basic.4y" ~ "basic.4y or less",
+                            education == "illiterate" ~ "basic.4y or less",
+                            TRUE ~ education
+                          ),taxLien = case_when(
+                            taxLien == "yes" ~ "unknown/yes",
+                            taxLien == "unknown" ~ "unknown/yes",
+                            TRUE ~ taxLien
+                          ))
+```
+
+# Deliverables 3:
+
+## 3. Split your data into a 65/35 training/test set.
+
+```{r,echo = TRUE, include= TRUE, class.source = 'fold-show'}
+set.seed(3456)
+# Remove 'y' and "campaign" and "pdays" variables from housing_subsidy_data
+housing_subsidy_data <- housing_subsidy_data[, !(names(housing_subsidy_data) %in% c("campaign", "pdays","y"))]
+
+# Create data partition
+trainIndex <- createDataPartition(housing_subsidy_data$y_numeric, p = 0.65, list = FALSE, times = 1)
+
+# Separate training and testing data
+housing_subsidy_data_train <- housing_subsidy_data[trainIndex, ]
+housing_subsidy_data_test <- housing_subsidy_data[-trainIndex, ]
+```
+
+# Deliverables 4:
+
+## 4. The Sensitivity (True Positive Rate) for a model with all the features is very low. Engineer new features that significantly increase the Sensitivity.
+
+### 4.a Interpret your new features in one paragraph.
+
+The engineered features in the dataset provide insights into demographic characteristics among housing subsidy recipients. `Age_group` categorizes individuals into five brackets for age-related analysis. `Education` simplifies attainment levels, while `Marital` distinguishes between marital statuses. `Job_marital_interaction` examines combined impacts of job type and marital status on subsidy eligibility, offering nuanced insights for policy interventions.
+
+```{r,echo = TRUE,collapse=FALSE,include= TRUE}
+housing_subsidy_data_engineered <- housing_subsidy_data %>%
+  # Age Groups
+  mutate(age_group = cut(age, breaks=c(0, 30, 40, 50, 60, 100), labels=c("18-30", "31-40", "41-50", "51-60", "60+"))) %>%
+  
+  # Education Levels
+  mutate(education = case_when(
+    education %in% c("basic.4y or less", "basic.6y", "basic.9y") ~ "basic",
+    education == "high.school" ~ "high school",
+    education %in% c("professional.course", "university.degree") ~ "professional",
+    TRUE ~ as.character(education)
+  )) %>%
+  
+  # Marital Status Groups
+  mutate(marital = case_when(
+    marital %in% c("married", "divorced") ~ "currently or previously married",
+    TRUE ~ "single/unknown"
+  )) %>%
+  
+  # Job-Marital Status Interaction
+  mutate(job_marital_interaction = interaction(job, marital, drop = TRUE))
+```
+
+### 4.b Show a regression summary for both the kitchen sink and your engineered regression.
+
+For the kitchen sink
+```{r, echo = TRUE,collapse=FALSE, message = FALSE, warning = FALSE}
+housing_subsidy <- glm(y_numeric ~ .,
+                        data = housing_subsidy_data_train,
+                        family = binomial(link = "logit"))
+
+summary(housing_subsidy)
+
+```
+
+For the engineered regression
+
+```{r, echo = TRUE,collapse=FALSE, message = FALSE, warning = FALSE}
+set.seed(3456)
+# Create data partition
+trainIndex_eng <- createDataPartition(housing_subsidy_data_engineered$y_numeric, p = 0.65, list = FALSE, times = 1)
+
+# Separate training and testing data
+housing_subsidy_data_engineered_train <- housing_subsidy_data_engineered[trainIndex_eng, ]
+housing_subsidy_data_engineered_test <- housing_subsidy_data_engineered[-trainIndex_eng, ]
+
+housing_subsidy_engineered <- glm(y_numeric ~ .,
+                        data = housing_subsidy_data_engineered_train,
+                        family = binomial(link = "logit"))
+
+summary(housing_subsidy_engineered)
+```
+## 4.c Cross validate both models; compare and interpret two facetted plots of ROC, Sensitivity and Specificity.
+
+Cross-validation for the kitchen model
+```{r, message = FALSE, warning = FALSE, class.source = 'fold-show'}
+# Convert y_numeric to factor with levels "yes" and "no"
+housing_subsidy_data$y <- factor(housing_subsidy_data$y_numeric, labels = c("no", "yes"))
+
+ctrl <- trainControl(method = "cv", number = 100, classProbs=TRUE, summaryFunction=twoClassSummary)
+
+cvFit <- train(y ~ ., data = housing_subsidy_data %>%
+                select(-y_numeric),
+                method="glm", family="binomial",
+                metric="ROC", trControl = ctrl)
+
+cvFit
+```
+Goodness of fit
+```{r, message = FALSE, warning = FALSE}
+dplyr::select(cvFit$resample, -Resample) %>%
+  gather(metric, value) %>%
+  left_join(gather(cvFit$results[2:4], metric, mean)) %>%
+  ggplot(aes(value)) + 
+    geom_histogram(bins=35, fill = "#FF006A") +
+    facet_wrap(~metric) +
+    geom_vline(aes(xintercept = mean), colour = "#981FAC", linetype = 3, size = 1.5) +
+    scale_x_continuous(limits = c(0, 1)) +
+    labs(x="Goodness of Fit", y="Count", title="CV Goodness of Fit Metrics - Base Model",
+         subtitle = "Across-fold mean reprented as dotted lines")
+```
+
+Cross-validation for the engineered model
+```{r, message = FALSE, warning = FALSE, class.source = 'fold-show'}
+# Convert y_numeric to factor with levels "yes" and "no"
+housing_subsidy_data_engineered$y <- factor(housing_subsidy_data_engineered$y_numeric, labels = c("no", "yes"))
+
+ctrl <- trainControl(method = "cv", number = 100, classProbs=TRUE, summaryFunction=twoClassSummary)
+
+cvFit <- train(y ~ ., data = housing_subsidy_data_engineered %>%
+                select(-y_numeric),
+                method="glm", family="binomial",
+                metric="ROC", trControl = ctrl)
+
+cvFit
+```
+Goodness of fit
+```{r, message = FALSE, warning = FALSE}
+dplyr::select(cvFit$resample, -Resample) %>%
+  gather(metric, value) %>%
+  left_join(gather(cvFit$results[2:4], metric, mean)) %>%
+  ggplot(aes(value)) + 
+    geom_histogram(bins=35, fill = "#FF006A") +
+    facet_wrap(~metric) +
+    geom_vline(aes(xintercept = mean), colour = "#981FAC", linetype = 3, size = 1.5) +
+    scale_x_continuous(limits = c(0, 1)) +
+    labs(x="Goodness of Fit", y="Count", title="CV Goodness of Fit Metrics - Engninered Model",
+         subtitle = "Across-fold mean reprented as dotted lines")
+```
+
+```{r, echo = TRUE,collapse=FALSE}
+# Make predictions on the testing set for the kitchen sink model
+testProbs <- data.frame(
+  Outcome = as.factor(housing_subsidy_data_test$y_numeric),
+  Probs = predict(housing_subsidy, newdata = housing_subsidy_data_test, type = "response")
+)
+
+testProbs <- 
+  testProbs %>%
+  mutate(predOutcome  = as.factor(ifelse(testProbs$Probs > 0.5 , 1, 0)))
+
+head(testProbs)
+
+```
+
+```{r, echo = TRUE,collapse = FALSE, warning = FALSE}
+# Make predictions on the testing set for the engineered model
+testProbs_eng <- data.frame(
+  Outcome = as.factor(housing_subsidy_data_engineered_test$y_numeric),
+  Probs = predict(housing_subsidy_engineered, newdata = housing_subsidy_data_engineered_test, type = "response")
+)
+
+testProbs_eng <- 
+  testProbs_eng %>%
+  mutate(predOutcome  = as.factor(ifelse(testProbs_eng$Probs > 0.5 , 1, 0)))
+
+head(testProbs_eng)
+```
+
+
+```{r, message = FALSE, warning = FALSE}
+ggplot(testProbs, aes(x = Probs, fill = as.factor(Outcome))) + 
+  geom_density() +
+  facet_grid(Outcome ~ .) +
+  scale_fill_manual(values = palette2) + xlim(0, 1) +
+  labs(x = "y", y = "Density of probabilities",
+       title = "Kitchen Sink Distribution of predicted probabilities by observed outcome") +
+   theme(strip.text.x = element_text(size = 18),
+        legend.position = "none")
+```
+```{r, message = FALSE, warning = FALSE}
+ggplot(testProbs_eng, aes(x = Probs, fill = as.factor(Outcome))) + 
+  geom_density() +
+  facet_grid(Outcome ~ .) +
+  scale_fill_manual(values = palette2) + xlim(0, 1) +
+  labs(x = "y", y = "Density of probabilities",
+       title = "Engineered Model - Distribution of predicted probabilities by observed outcome") +
+   theme(strip.text.x = element_text(size = 18),
+        legend.position = "none")
+```
+
+```{r, echo = TRUE,collapse = FALSE, warning = FALSE}
+caret::confusionMatrix(testProbs$predOutcome, testProbs$Outcome, 
+                       positive = "1")
+```
+```{r, echo = TRUE,collapse = FALSE, warning = FALSE}
+caret::confusionMatrix(testProbs_eng$predOutcome, testProbs$Outcome, 
+                       positive = "1")
+```
+**Interpretation**
+
+Looking at the confusion matrix we can interpret the following results:
+For the kitchen  model: The confusion matrix shows the counts of true positive (1259), false positive (121), false negative (24), and true negative (36) predictions.
+The model's overall accuracy is 89.93%, indicating the proportion of correctly classified instances. The 95% CI gives a range within which we can be 95% confident that the true accuracy lies.
+The Sensitivity and Specificity of the model is 25% and 98%, respectively. The interpretation is that the model is better at predicting those who are going to take the credit than those who will not. 
+Overall, while the model has high specificity and negative predictive value, indicating it performs well in identifying true negatives, its sensitivity and positive predictive value are relatively low, suggesting room for improvement in identifying true positives. Additionally, the Kappa statistic indicates fair agreement between predictions and actual outcomes. Further analysis and possibly model refinement may be needed to improve performance, especially in correctly identifying positive cases.
+For the Engineered  model: The confusion matrix shows the counts of true positive (1260), false positive (117), false negative (23), and true negative (40) predictions.
+The engineered model also shows high accuracy, with a slightly higher value compared to the kitchen model.
+The sensitivity of the engineered model is higher compared to the kitchen model, indicating an improvement in correctly identifying positive cases.
+Both positive and negative predictive values are slightly higher for the engineered model, indicating better performance in correctly classifying positive and negative cases.
+The balanced accuracy of the engineered model is also higher compared to the kitchen model, suggesting improved performance overall.
+Comparing both models, the engineered model generally performs better in terms of sensitivity, positive predictive value, kappa statistic, and balanced accuracy. However, both models still have room for improvement, especially in correctly identifying positive cases. Further analysis and refinement may be necessary to enhance performance.
+
+# Deliverables 5
+
+## Output an ROC curve for your new model and interpret it.
+
+```{r}
+# Create ROC curve
+roc_curve <- roc(testProbs_eng$Outcome, testProbs_eng$Probs)
+
+# Plot ROC curve
+plot(roc_curve, main = "ROC Curve for Engineered Housing Subsidy Model",
+     xlab = "False Positive Rate", ylab = "True Positive Rate")
+```
+
+**Area under Curve**
+
+```{r}
+pROC::auc(testProbs_eng$Outcome, testProbs_eng$Probs)
+```
+
+The result of AUC is 0.80 which indicates that the model has a good ability to discriminate between homwowners and is effective in identifying homwowners who are going to take the credit and between the ones who are not going to take it.It means that when you randomly select a positive case and a negative case, the probability that the model will correctly rank them is 0.80. 
+
+# Deliverables 6
+
+## 6.1 Develop a cost benefit analysis.
+
+We'll be using the following assumptions:
+
+- Marketing Allocation Cost: $2,850 per homeowner if predicted to take the credit.
+- Credit Cost: $5,000 per homeowner who actually takes the credit.
+- Home Premium: $10,000 per home that transacted after taking the credit.
+- Neighborhood Premium: $56,000 distributed among homes surrounding the repaired home. For simplicity, we'll assume this premium is realized for each true positive.
+- Take Rate: The probability that a homeowner takes the credit if predicted to do so is 25%.
+
+### Cost/Benefit Equations
+##6.a Write out the cost/benefit equation for each confusion metric.
+**True Positives (TP)**:  
+- Benefit: $TP \times 0.25 \times (10,000 + 56,000)$. The 25% take rate implies that only a quarter of the homeowners predicted to take the credit will actually do so, and they will generate both home and neighborhood premiums.  
+- Cost: $TP \times 2,850$ for marketing allocation $+ TP\times0.25\times5,000$ for the credit cost for those who take it.
+
+The cost/benefit equation for TP is:  
+$CB_{TP} = TP \times 0.25 \times (10,000 + 56,000) - TP \times (2,850 + 0.25 \times 5,000) \iff CB_{TP} = 12400 /times TP$
+
+**True Negatives (TN):**  
+- Benefit: $0 (since no marketing resources are allocated, and no credit is taken).  
+- Cost: $0 (since no marketing resources are allocated, and no credit is taken).
+
+The cost/benefit equation for TN is simply:  
+$CB_{TN} = 0$
+
+**False Positives (FP):**
+- Benefit: $0 (since the credit was not taken despite the prediction).
+- Cost: $FP \times 2,850$ for the marketing allocation that did not result in taking the credit.
+
+The cost/benefit equation for FP is:
+$CB_{FP} = - FP \times 2,850$
+
+**False Negatives (FN):**
+- Benefit and Cost: $0 (it's assumed that the benefit of the credit is zero since these individuals take the credit without being influenced by the marketing campaign).
+
+The cost/benefit equation for FN is:
+$CB_{FN} = 0$
+
+## 6.b Create the ‘Cost/Benefit Table’ as seen above
+```{r, warning = FALSE,class.source = 'fold-show'}
+cost_benefit_table <-
+   testProbs %>%
+      count(predOutcome, Outcome) %>%
+      summarize(True_Negative = sum(n[predOutcome==0 & Outcome==0]),
+                True_Positive = sum(n[predOutcome==1 & Outcome==1]),
+                False_Negative = sum(n[predOutcome==0 & Outcome==1]),
+                False_Positive = sum(n[predOutcome==1 & Outcome==0])) %>%
+       gather(Variable, Count) %>%
+       mutate(Revenue =
+               case_when(Variable == "True_Negative"  ~ Count * 0,
+                         Variable == "True_Positive"  ~ 12400 * Count,
+                         Variable == "False_Negative" ~ Count * 0,
+                         Variable == "False_Positive" ~ 2850 * Count)) %>%
+    bind_cols(data.frame(Description = c(
+              "Predicted correctly homeowner would not enter the credit program, no marketing resources were allocated, and no credit was allocated. Thus, the net revenue gain for a true negative is $0.",
+              "Predicted correctly homeowner would enter credit program; allocated the marketing resources, and 25% ultimately achieved the credit. Per the formula below, we count a net revenue gain of $12,400 per true positive",
+              "We predicted that a homeowner would not enter the credit program but they did. These are likely homeowners who signed up for reasons unrelated to the marketing campaign. Thus, the net revenue gain for a false negative is $0.",
+              "Predicted incorrectly homeowner would enter the credit program; allocated marketing resources; no credit allocated. We count a net revenue loss of $2,850 per false positive")))
+cost_benefit_table
+```
+
+## 6.c Plot the confusion metric outcomes for each Threshold
+
+```{r,warning = FALSE,class.source = 'fold-show'}
+whichThreshold <- 
+  iterateThresholds(
+     data=testProbs, observedClass = Outcome, predictedProbs = Probs)
+
+whichThreshold[1:5,]
+```
+```{r,warning = FALSE,class.source = 'fold-show'}
+whichThreshold_eng <- 
+  iterateThresholds(
+     data=testProbs_eng, observedClass = Outcome, predictedProbs = Probs)
+
+whichThreshold_eng[1:5,]
+```
+
+```{r,warning = FALSE}
+whichThreshold_eng <- 
+  whichThreshold_eng %>%
+    dplyr::select(starts_with("Count"), Threshold) %>%
+    gather(Variable, Count, -Threshold) %>%
+    mutate(Revenue =
+               case_when(Variable == "Count_TN"  ~ Count * 0,
+                         Variable == "Count_TP"  ~ 12400 * Count,
+                         Variable == "Count_FN" ~ Count * 0,
+                         Variable == "Count_FP" ~ 2850 * Count))
+```
+
+### 6.d Create two small multiple plots that show Threshold as a function of Total_Revenue and Total_Count_of_Credits. Interpret this
+```{r,warning = FALSE}
+whichThreshold_eng %>%
+  ggplot(.,aes(Threshold, Revenue, colour = Variable)) +
+  geom_point() +
+  scale_colour_manual(values = palette5[c(5, 1:3)]) +    
+  labs(title = "Revenue by confusion matrix type and threshold",
+       y = "Revenue") +
+  plotTheme() +
+  guides(colour=guide_legend(title = "Confusion Matrix"))
+```
+**Interpretation**
+
+X-axis (Threshold): This represents the threshold used for classification. Threshold determines the probability at which the model assigns a positive label to an observation. By varying the threshold, you can adjust the balance between true positives and false positives.
+
+Y-axis (Revenue): This represents the total revenue associated with each threshold, considering different confusion matrix types. It shows the financial implications of using different thresholds for classification.
+
+Color legend (Variable): It distinguishes between different confusion matrix types (True Positives, False Positives, etc.). Each color represents a different aspect of the model's performance.
+
+##Interpreting the plot:
+
+As the threshold increases, the total revenue generally tends to decrease. This is because increasing the threshold leads to fewer positive predictions (both true positives and false positives decrease), resulting in reduced revenue from credits and premiums.
+
+True Positives contribute positively to revenue, as indicated by the upward trend in the True Positive data points. This makes sense because correctly identifying homeowners who will take the credit leads to revenue from both home premiums and neighborhood premiums.
+False Positives contribute negatively to revenue, as indicated by the downward trend in the False Positive data points. This is because falsely allocating marketing resources to homeowners who won't take the credit incurs costs without generating revenue from credits or premiums.
+
+The plot helps in understanding the trade-off between true positives (revenue generation) and false positives (cost generation) at different threshold levels. It highlights the importance of selecting an optimal threshold that maximizes revenue while minimizing costs.
+
+Overall, this visualization provides valuable insights into how different threshold choices impact the financial outcomes of the model, considering both revenue generation and cost implications. It can help stakeholders make informed decisions about selecting an appropriate threshold for deployment based on their financial objectives and risk tolerance.
+
+## 6.e Create a table of the ```Total_Revenue``` and ```Total_Count_of_Credits``` allocated for 2 categories. 50%_Threshold and your Optimal_Threshold
+```{r,warning = FALSE,class.source = 'fold-show'}
+# Filter for the 50% threshold
+threshold_50_table <- whichThreshold_eng %>%
+  filter(Threshold == 0.50)
+
+# Filter for the "Optimal" 25% threshold
+threshold_25_table <- whichThreshold_eng %>%
+  filter(Threshold == 0.25)
+
+print("50% Threshold Table:")
+print(threshold_50_table)
+
+print("25% Threshold Table:")
+print(threshold_25_table)
+```
+## Deliverables 7
+
+### Conclude whether and why this model should or shouldn’t be put into production. What could make the model better? What would you do to ensure that the marketing materials resulted in a better response rate?
+The decision to deploy the model into production depends on various factors, including its performance metrics (such as AUC), the potential cost savings or revenue gains predicted by the cost-benefit analysis, and other considerations such as ethical and legal implications.
+
+To improve the model, we can consider refining the features used for prediction, experimenting with different machine learning algorithms, and collecting more data to train the model.
+
+To ensure that marketing materials result in a better response rate, we can  conduct A/B testing to evaluate different marketing strategies, personalize marketing campaigns based on individual homeowner characteristics, and continuously monitor and optimize the marketing approach based on feedback and performance metrics.
